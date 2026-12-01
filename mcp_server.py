@@ -13,8 +13,11 @@ Security happens in two layers:
            and an entry's author always comes from the token, never from the request, so an
            agent can't post as someone else.
 """
+import os
 import re
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 
 import anyio
@@ -84,10 +87,32 @@ mcp = MCPServer(
     ),
 )
 
-# In-memory storage. A real deployment would use a database.
+# Storage: a SQLite database file, so the changelog survives restarts.
+# Defaults to changelog.db next to this file; set CHANGELOG_DB to put it elsewhere.
 # Summaries can run several lines (intro + bullet points); newlines are kept, other
 # control characters are stripped.
-_entries: list[dict] = []
+DB_PATH = os.getenv("CHANGELOG_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                 "changelog.db"))
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _init_db() -> None:
+    with closing(_db()) as conn, conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS entries (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            author  TEXT    NOT NULL,
+            repo    TEXT    NOT NULL,
+            commit_sha TEXT NOT NULL,
+            summary TEXT    NOT NULL,
+            at      INTEGER NOT NULL)""")
+
+
+_init_db()
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -122,6 +147,10 @@ def log_update(summary: str, repo: str, commit: str) -> str:
     post updates as the user who signed in.
     """
     author = _require_scope("updates:write")
+    # Step-up, checked here too (defense in depth): posting as someone needs a recent password.
+    auth_time = (get_access_token().claims or {}).get("auth_time")
+    if not isinstance(auth_time, int) or time.time() - auth_time > config.WRITE_MAX_AGE_SECONDS:
+        raise ToolError("login_required: posting needs a password entered in the last 15 minutes")
     # Input validation: summaries come from commit messages and AI output, so treat them as
     # untrusted. Strip control characters and cap the length; check repo/commit formats.
     summary = _CONTROL_CHARS.sub("", summary).strip()
@@ -131,8 +160,12 @@ def log_update(summary: str, repo: str, commit: str) -> str:
         raise ToolError("invalid repo name")
     if not _COMMIT_RE.match(commit):
         raise ToolError("commit must be a 7-40 character hex hash")
-    _entries.append({"author": author, "repo": repo, "commit": commit[:7],
-                     "summary": summary, "at": int(time.time())})
+    # Parameterized query (the ? placeholders): user text is never pasted into the SQL,
+    # so a summary like "'); DROP TABLE entries;--" is stored as plain text.
+    with closing(_db()) as conn, conn:
+        conn.execute("INSERT INTO entries (author, repo, commit_sha, summary, at) "
+                     "VALUES (?, ?, ?, ?, ?)",
+                     (author, repo, commit[:7], summary, int(time.time())))
     return f"Logged update for {author} in {repo} ({commit[:7]})"
 
 
@@ -140,15 +173,19 @@ def log_update(summary: str, repo: str, commit: str) -> str:
 def get_team_doc() -> str:
     """Return the team changelog as Markdown, grouped by person, newest first. Requires doc:read."""
     _require_scope("doc:read")
-    if not _entries:
+    with closing(_db()) as conn:
+        rows = conn.execute("SELECT author, repo, commit_sha, summary, at FROM entries "
+                            "ORDER BY author, at DESC, id DESC").fetchall()
+    if not rows:
         return "# Team changelog\n\n_No updates yet._"
     lines = ["# Team changelog"]
-    for author in sorted({e["author"] for e in _entries}):
-        lines.append(f"\n## {author}")
-        for e in sorted((e for e in _entries if e["author"] == author),
-                        key=lambda e: e["at"], reverse=True):
-            when = datetime.fromtimestamp(e["at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            lines.append(f"\n### {e['repo']} `{e['commit']}` ({when})\n\n{e['summary']}")
+    current_author = None
+    for e in rows:
+        if e["author"] != current_author:
+            current_author = e["author"]
+            lines.append(f"\n## {current_author}")
+        when = datetime.fromtimestamp(e["at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        lines.append(f"\n### {e['repo']} `{e['commit_sha']}` ({when})\n\n{e['summary']}")
     return "\n".join(lines)
 
 

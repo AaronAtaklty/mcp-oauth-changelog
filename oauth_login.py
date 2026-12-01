@@ -7,8 +7,9 @@ Full flow:
   3. Read the auth server metadata            -> learn its endpoints              (RFC 8414)
   4. Make a PKCE verifier + challenge, open the login page in the browser
   5. Catch the redirect on localhost, check `state`, take the code
-  6. Exchange code + verifier for an access token
-  7. Cache the token (owner-only file permissions) until it expires
+  6. Exchange code + verifier for an access token, plus an OIDC ID token
+  7. Check the ID token (signature, issuer, audience = this app, nonce) to learn who signed in
+  8. Cache the access token (owner-only file permissions) until it expires
 """
 import base64
 import hashlib
@@ -26,6 +27,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 
 import config
+import oidc
 
 TOKEN_CACHE = Path(os.getenv("CHANGELOG_TOKEN_CACHE", Path.home() / ".team-changelog" / "token.json"))
 
@@ -76,14 +78,17 @@ def _wait_for_callback() -> dict:
     return result
 
 
-def _get_authorization_code(meta: dict, scope: str, challenge: str, state: str,
+def _get_authorization_code(meta: dict, scope: str, challenge: str, state: str, nonce: str,
                             headless_user: str | None, headless_password: str | None) -> dict:
     params = {
         "response_type": "code", "client_id": config.CLIENT_ID,
         "redirect_uri": config.CLIENT_REDIRECT_URI, "scope": scope, "state": state,
         "code_challenge": challenge, "code_challenge_method": "S256",
         "resource": meta["resource"],  # RFC 8707: say which server the token is for
+        "nonce": nonce,                # OIDC: must come back inside the ID token
     }
+    if config.WRITE_SCOPES & set(scope.split()):
+        params["max_age"] = config.WRITE_MAX_AGE_SECONDS  # OIDC: "the password must be recent"
     if headless_user:
         # Simulates the user typing into the login page; used for demos and tests.
         r = httpx.post(meta["authorization_endpoint"],
@@ -113,12 +118,19 @@ def login(scope: str, user: str | None = None, password: str | None = None) -> s
     meta = discover(config.MCP_RESOURCE)
     verifier, challenge = make_pkce_pair()
     state = secrets.token_urlsafe(16)
-    callback = _get_authorization_code(meta, scope, challenge, state, user, password)
+    nonce = secrets.token_urlsafe(16)
+    callback = _get_authorization_code(meta, scope, challenge, state, nonce, user, password)
     # state must come back exactly as sent, otherwise this redirect wasn't started by us (CSRF)
     if callback.get("state") != state:
         raise SystemExit("state mismatch: possible CSRF, aborting")
     token = _exchange_code(meta, callback["code"], verifier)
     print(f"[token] got access token, scope='{token['scope']}', expires in {token['expires_in']}s")
+    if "id_token" in token:
+        max_age = (config.WRITE_MAX_AGE_SECONDS
+                   if config.WRITE_SCOPES & set(scope.split()) else None)
+        claims = oidc.verify_id_token(token["id_token"], config.CLIENT_ID, nonce, max_age)
+        token["name"] = claims.get("name", claims["sub"])
+        print(f"[oidc] ID token verified: signed in as {token['name']} ({claims['sub']})")
     _save_cached(token)
     return token["access_token"]
 
@@ -127,7 +139,7 @@ def login(scope: str, user: str | None = None, password: str | None = None) -> s
 def _save_cached(token: dict) -> None:
     TOKEN_CACHE.parent.mkdir(parents=True, exist_ok=True)
     data = {"access_token": token["access_token"], "scope": token["scope"],
-            "expires_at": int(time.time()) + int(token["expires_in"])}
+            "name": token.get("name"), "expires_at": int(time.time()) + int(token["expires_in"])}
     # 0o600 = only your user can read it. A token is a password while it's valid.
     fd = os.open(TOKEN_CACHE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:

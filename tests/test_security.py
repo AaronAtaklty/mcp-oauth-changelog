@@ -18,7 +18,14 @@ import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# Use a throwaway database for tests, never the real changelog.db
+import os  # noqa: E402
+import sqlite3  # noqa: E402
+import tempfile  # noqa: E402
+os.environ["CHANGELOG_DB"] = os.path.join(tempfile.mkdtemp(), "test_changelog.db")
 import auth_server  # noqa: E402
+import oidc  # noqa: E402
+import web_app  # noqa: E402
 import agent  # noqa: E402
 import oauth_login  # noqa: E402
 import config  # noqa: E402
@@ -41,8 +48,9 @@ def _serve(app, url):
 def servers():
     a = _serve(auth_server.app, config.AUTH_SERVER_URL)
     m = _serve(mcp_server.app, config.MCP_SERVER_URL)
+    w = _serve(web_app.app, config.WEB_APP_URL)
     yield
-    a.should_exit = m.should_exit = True
+    a.should_exit = m.should_exit = w.should_exit = True
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +65,7 @@ def mint(**overrides) -> str:
     now = int(time.time())
     claims = {"iss": config.AUTH_SERVER_URL, "sub": "aaron", "aud": config.MCP_RESOURCE,
               "client_id": config.CLIENT_ID, "scope": "updates:write doc:read",
-              "iat": now, "exp": now + 300}
+              "iat": now, "exp": now + 300, "auth_time": now}
     claims.update(overrides)
     return jwt.encode(claims, auth_server._private_key, algorithm="RS256",
                       headers={"kid": auth_server._KID})
@@ -193,6 +201,22 @@ def test_multiline_summary_kept():
     assert not is_error and text in doc
 
 
+def test_entries_saved_to_database_file():
+    call(mint(sub="aaron"), "log_update", update(summary="Persisted entry"))
+    # Read the file directly, like a fresh server process would after a restart
+    with sqlite3.connect(os.environ["CHANGELOG_DB"]) as conn:
+        rows = conn.execute("SELECT author FROM entries WHERE summary = ?",
+                            ("Persisted entry",)).fetchall()
+    assert rows == [("aaron",)]
+
+
+def test_sql_injection_stored_as_text():
+    evil = "x'); DROP TABLE entries;--"
+    is_error, _ = call(mint(sub="aaron"), "log_update", update(summary=evil))
+    _, doc = call(mint(), "get_team_doc")
+    assert not is_error and evil in doc  # table still exists and text is stored literally
+
+
 def test_control_characters_stripped():
     call(mint(sub="aaron"), "log_update", update(summary="clean\x1b[31m text"))
     _, doc = call(mint(), "get_team_doc")
@@ -281,3 +305,232 @@ def test_wrong_password_rejected():
         "code_challenge": challenge, "code_challenge_method": "S256",
         "resource": config.MCP_RESOURCE, "username": "aaron", "password": "wrong"})
     assert r.status_code == 401
+
+
+# --- Step-up at the MCP server ---------------------------------------------------------------
+def test_posting_needs_recent_password():
+    stale = mint(auth_time=int(time.time()) - config.WRITE_MAX_AGE_SECONDS - 60)
+    is_error, text = call(stale, "log_update", update())
+    assert is_error and "login_required" in text
+
+
+def test_reading_works_with_older_login():
+    stale = mint(auth_time=int(time.time()) - config.WRITE_MAX_AGE_SECONDS - 60)
+    assert call(stale, "get_team_doc")[0] is False
+
+
+# --- OpenID Connect --------------------------------------------------------------------------
+AS = config.AUTH_SERVER_URL
+
+
+def authz_params(client_id=None, scope="openid profile email doc:read", nonce="n-123", **extra):
+    client_id = client_id or config.CLIENT_ID
+    verifier, challenge = oauth_login.make_pkce_pair()
+    p = {"response_type": "code", "client_id": client_id,
+         "redirect_uri": config.CLIENTS[client_id]["redirect_uri"], "scope": scope,
+         "state": "st", "nonce": nonce, "code_challenge": challenge,
+         "code_challenge_method": "S256", "resource": config.MCP_RESOURCE, **extra}
+    return p, verifier
+
+
+def code_from(resp):
+    assert resp.status_code == 302, resp.text
+    return parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
+
+
+def password_login(browser, params, user="aaron", pw="demo-password"):
+    return browser.post(f"{AS}/authorize", data={**params, "username": user, "password": pw})
+
+
+def tokens_for(params, verifier, code, secret=None):
+    data = {"grant_type": "authorization_code", "code": code, "code_verifier": verifier,
+            "client_id": params["client_id"], "redirect_uri": params["redirect_uri"]}
+    if secret:
+        data["client_secret"] = secret
+    return httpx.post(f"{AS}/token", data=data)
+
+
+def test_oidc_discovery_document():
+    meta = httpx.get(f"{AS}/.well-known/openid-configuration").json()
+    assert meta["issuer"] == AS and "openid" in meta["scopes_supported"]
+    assert meta["userinfo_endpoint"].endswith("/userinfo")
+    assert meta["id_token_signing_alg_values_supported"] == ["RS256"]
+
+
+def test_id_token_issued_and_verifies():
+    p, v = authz_params()
+    toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
+    claims = oidc.verify_id_token(toks["id_token"], config.CLIENT_ID, "n-123")
+    assert claims["sub"] == "aaron" and claims["name"] == "Aaron"
+    assert claims["email"] == "aaron@example.com" and claims["aud"] == config.CLIENT_ID
+
+
+def test_no_id_token_without_openid_scope():
+    p, v = authz_params(scope="doc:read")
+    toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
+    assert "id_token" not in toks
+
+
+def test_id_token_only_has_claims_for_granted_scopes():
+    p, v = authz_params(scope="openid doc:read")
+    toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
+    claims = oidc.verify_id_token(toks["id_token"], config.CLIENT_ID, "n-123")
+    assert "email" not in claims and "name" not in claims
+
+
+def test_replayed_id_token_rejected_by_nonce():
+    p, v = authz_params(nonce="original")
+    toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
+    with pytest.raises(ValueError, match="nonce"):
+        oidc.verify_id_token(toks["id_token"], config.CLIENT_ID, "a-different-login")
+
+
+def test_id_token_for_another_app_rejected():
+    p, v = authz_params()
+    toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
+    with pytest.raises(ValueError):
+        oidc.verify_id_token(toks["id_token"], config.WEB_CLIENT_ID, "n-123")
+
+
+def test_access_token_cannot_be_used_as_id_token():
+    p, v = authz_params()
+    toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
+    with pytest.raises(ValueError):
+        oidc.verify_id_token(toks["access_token"], config.CLIENT_ID, "n-123")
+
+
+def test_max_age_enforced_by_client():
+    now = int(time.time())
+    old = auth_server._sign({"iss": AS, "sub": "aaron", "aud": config.CLIENT_ID, "iat": now,
+                             "exp": now + 300, "nonce": "n", "auth_time": now - 3600})
+    with pytest.raises(ValueError, match="max_age"):
+        oidc.verify_id_token(old, config.CLIENT_ID, "n", max_age=900)
+
+
+def test_userinfo():
+    p, v = authz_params()
+    toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
+    r = httpx.get(f"{AS}/userinfo", headers={"Authorization": f"Bearer {toks['access_token']}"})
+    assert r.json() == {"sub": "aaron", "name": "Aaron", "email": "aaron@example.com"}
+    assert httpx.get(f"{AS}/userinfo").status_code == 401
+    assert httpx.get(f"{AS}/userinfo",
+                     headers={"Authorization": f"Bearer {mint(scope='doc:read')}"}).status_code == 403
+
+
+# --- Confidential client ---------------------------------------------------------------------
+def test_web_client_needs_its_secret():
+    p, v = authz_params(client_id=config.WEB_CLIENT_ID)
+    code = code_from(password_login(httpx.Client(), p))
+    assert tokens_for(p, v, code, secret="wrong").status_code == 401
+    p, v = authz_params(client_id=config.WEB_CLIENT_ID)
+    code = code_from(password_login(httpx.Client(), p))
+    assert tokens_for(p, v, code).status_code == 401  # no secret at all
+    p, v = authz_params(client_id=config.WEB_CLIENT_ID)
+    code = code_from(password_login(httpx.Client(), p))
+    assert tokens_for(p, v, code, secret=config.WEB_CLIENT_SECRET).status_code == 200
+
+
+# --- SSO and its limits ----------------------------------------------------------------------
+def test_sso_second_app_skips_password():
+    browser = httpx.Client()
+    p, _ = authz_params()                                  # sign in once through the agent
+    code_from(password_login(browser, p))
+    p2, _ = authz_params(client_id=config.WEB_CLIENT_ID)  # then open the website
+    r = browser.get(f"{AS}/authorize", params=p2)
+    assert r.status_code == 302 and "code=" in r.headers["location"]
+
+
+def test_no_session_shows_login_form():
+    p, _ = authz_params()
+    r = httpx.get(f"{AS}/authorize", params=p)
+    assert r.status_code == 200 and 'name="password"' in r.text
+
+
+def test_sso_cookie_flags():
+    p, _ = authz_params()
+    r = password_login(httpx.Client(), p)
+    cookie = r.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=lax" in cookie
+
+
+def test_forged_session_cookie_ignored():
+    p, _ = authz_params()
+    r = httpx.get(f"{AS}/authorize", params=p, cookies={"idp_session": "made-up"})
+    assert r.status_code == 200 and 'name="password"' in r.text
+
+
+def test_prompt_login_forces_password():
+    browser = httpx.Client()
+    p, _ = authz_params()
+    code_from(password_login(browser, p))
+    p2, _ = authz_params(prompt="login")
+    assert browser.get(f"{AS}/authorize", params=p2).status_code == 200
+
+
+def test_idle_timeout_ends_session():
+    browser = httpx.Client()
+    p, _ = authz_params()
+    code_from(password_login(browser, p))
+    session = auth_server._sessions[browser.cookies["idp_session"]]
+    session["last_seen"] -= config.SSO_IDLE_TIMEOUT_SECONDS + 1    # pretend 30 min passed
+    assert browser.get(f"{AS}/authorize", params=authz_params()[0]).status_code == 200
+
+
+def test_absolute_limit_ends_session():
+    browser = httpx.Client()
+    p, _ = authz_params()
+    code_from(password_login(browser, p))
+    auth_server._sessions[browser.cookies["idp_session"]]["expires"] = time.time() - 1
+    assert browser.get(f"{AS}/authorize", params=authz_params()[0]).status_code == 200
+
+
+def test_write_access_needs_fresh_password_even_with_sso():
+    browser = httpx.Client()
+    p, _ = authz_params()
+    code_from(password_login(browser, p))
+    session = auth_server._sessions[browser.cookies["idp_session"]]
+    session["auth_time"] -= config.WRITE_MAX_AGE_SECONDS + 60       # password entered 16+ min ago
+    read_only, _ = authz_params(client_id=config.WEB_CLIENT_ID)
+    assert browser.get(f"{AS}/authorize", params=read_only).status_code == 302   # SSO still OK
+    write, _ = authz_params(scope="openid updates:write")
+    assert browser.get(f"{AS}/authorize", params=write).status_code == 200       # password again
+
+
+def test_logout_ends_sso_and_only_redirects_to_known_apps():
+    browser = httpx.Client()
+    p, _ = authz_params()
+    code_from(password_login(browser, p))
+    r = browser.get(f"{AS}/logout", params={"post_logout_redirect_uri": "https://evil.example/"})
+    assert r.status_code == 200                     # no open redirect to an unknown site
+    assert browser.get(f"{AS}/authorize", params=authz_params()[0]).status_code == 200
+
+
+# --- The website (end to end in a simulated browser) -----------------------------------------
+def web_sign_in(browser):
+    r = browser.get(f"{config.WEB_APP_URL}/login")
+    r = browser.get(r.headers["location"])
+    if r.status_code == 200:  # login form shown: type the password
+        form = {**dict(parse_qs(urlparse(r.request.url.raw_path.decode()).query, keep_blank_values=True))}
+        form = {k: v[0] for k, v in form.items()}
+        r = password_login(browser, form)
+    r = browser.get(r.headers["location"])           # back to the website's /callback
+    return browser.get(f"{config.WEB_APP_URL}/")
+
+
+def test_website_sign_in_shows_name_and_changelog():
+    call(mint(sub="maya"), "log_update", update(summary="Website test entry"))
+    page = web_sign_in(httpx.Client()).text
+    assert "Signed in as <b>Aaron</b>" in page and "Website test entry" in page
+
+
+def test_website_escapes_summaries():
+    call(mint(sub="maya"), "log_update", update(summary="<script>alert(1)</script>"))
+    page = web_sign_in(httpx.Client()).text
+    assert "<script>alert(1)</script>" not in page and "&lt;script&gt;" in page
+
+
+def test_website_rejects_callback_with_wrong_state():
+    browser = httpx.Client()
+    browser.get(f"{config.WEB_APP_URL}/login")
+    r = browser.get(f"{config.WEB_APP_URL}/callback", params={"code": "x", "state": "attacker"})
+    assert "state mismatch" in r.text

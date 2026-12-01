@@ -24,7 +24,7 @@ from mcp.client.streamable_http import streamable_http_client
 import config
 import oauth_login
 
-DEFAULT_SCOPE = "updates:write doc:read"
+DEFAULT_SCOPE = "openid profile updates:write doc:read"
 
 
 # --- Reading the push from git ---------------------------------------------------------------
