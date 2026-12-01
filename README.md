@@ -104,5 +104,5 @@ Demo users: `aaron` / `demo-password`, `maya` / `maya-password`.
 
 ## How this was built
 
-I built this with an AI coding assistant, then reviewed it, ran it, and checked every control with
-the test suite, including breaking checks on purpose to confirm the tests catch them.
+Built with the assistance of [Claude Code](https://claude.com/claude-code).
+
