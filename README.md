@@ -104,5 +104,4 @@ Demo users: `aaron` / `demo-password`, `maya` / `maya-password`.
 
 ## How this was built
 
-Built with the assistance of [Claude Code](https://claude.com/claude-code).
-
+Built with the assistance of Claude Code.

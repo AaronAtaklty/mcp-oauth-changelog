@@ -11,8 +11,9 @@ Security happens in two layers:
            gets a 401 that tells the client where to go to log in (RFC 9728).
   Layer 2, every tool call: the token must carry the scope that tool needs (least privilege),
            and an entry's author always comes from the token, never from the request, so an
-           agent can't post as someone else.
+           agent can't post as someone else. Posting also requires a password entered in the last 15 minutes (step-up authentication).
 """
+
 import os
 import re
 import sqlite3

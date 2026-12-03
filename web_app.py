@@ -16,6 +16,8 @@ import html
 import secrets
 import time
 from urllib.parse import urlencode
+import nh3
+from markdown_it import MarkdownIt
 
 import httpx
 from fastapi import Cookie, FastAPI
@@ -32,6 +34,8 @@ LOGIN_COOKIE, SESSION_COOKIE = "web_login_tx", "web_session"
 _logins: dict[str, dict] = {}     # in-progress logins: transaction id -> state, nonce, verifier
 _sessions: dict[str, dict] = {}   # signed-in browsers: session id -> user + access token
 
+# Raw HTML in summaries is NOT allowed through; it's shown as text.
+_md = MarkdownIt("commonmark", {"html": False})
 
 def _page(body: str) -> HTMLResponse:
     return HTMLResponse(f"""<html><head><title>Team changelog</title></head>
@@ -49,10 +53,15 @@ async def home(web_session: str | None = Cookie(default=None)):
     is_error, doc = await call_tool(s["access_token"], "get_team_doc")
     # Summaries are written by other people and by AI, so they are untrusted: escape them
     # before putting them in the page, or a summary containing <script> would run (XSS).
-    content = html.escape(doc)
+    if is_error:
+        content = f"<pre>ERROR: {html.escape(doc)}</pre>"
+    else:
+        # Summaries are untrusted (other people + AI). Render Markdown with raw HTML off,
+        # then sanitize the result, so formatting works but scripts can't run (XSS).
+        content = nh3.clean(_md.render(doc))
     return _page(f"""<p>Signed in as <b>{html.escape(s['name'])}</b> ({html.escape(s['email'])})
  &middot; <a href="/logout">Sign out</a></p>
-<pre style="white-space:pre-wrap">{'ERROR: ' if is_error else ''}{content}</pre>""")
+{content}""")
 
 
 @app.get("/login")
