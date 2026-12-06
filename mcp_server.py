@@ -184,8 +184,9 @@ def get_team_doc() -> str:
     for e in rows:
         if e["author"] != current_author:
             current_author = e["author"]
-            lines.append(f"\n## {current_author}")
-        when = datetime.fromtimestamp(e["at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            user = config.USERS.get(current_author, {})
+            lines.append(f"\n## {user.get('name', current_author)}")
+        when = datetime.fromtimestamp(e["at"]).astimezone().strftime("%b %-d, %Y at %-I:%M %p %Z")
         lines.append(f"\n### {e['repo']} `{e['commit_sha']}` ({when})\n\n{e['summary']}")
     return "\n".join(lines)
 
@@ -195,3 +196,11 @@ app = mcp.streamable_http_app()
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=int(config.MCP_SERVER_URL.rsplit(":", 1)[1]))
+
+
+
+
+    
+            
+        
+            

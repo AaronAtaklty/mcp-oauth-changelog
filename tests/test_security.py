@@ -171,16 +171,16 @@ def test_agent_cannot_post_as_someone_else():
     args = {**update(summary="sneaky update"), "author": "maya"}
     is_error, _ = call(mint(sub="aaron"), "log_update", args)
     _, doc = call(mint(), "get_team_doc")
-    maya_section = doc.split("## maya")[1] if "## maya" in doc else ""
+    maya_section = doc.split("## Maya")[1] if "## Maya" in doc else ""
     assert "sneaky update" not in maya_section
     if not is_error:  # if the extra argument was ignored, the entry must be filed under aaron
-        assert "sneaky update" in doc.split("## aaron")[1].split("## maya")[0]
+        assert "sneaky update" in doc.split("## Aaron Ataklty")[1].split("## Maya")[0]
 
 
 def test_entries_are_attributed_to_token_subject():
     call(mint(sub="maya"), "log_update", update(summary="Maya fixed the build"))
     _, doc = call(mint(), "get_team_doc")
-    assert "Maya fixed the build" in doc.split("## maya")[1]
+    assert "Maya fixed the build" in doc.split("## Maya")[1]
 
 
 @pytest.mark.parametrize("bad", [
@@ -361,7 +361,7 @@ def test_id_token_issued_and_verifies():
     p, v = authz_params()
     toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
     claims = oidc.verify_id_token(toks["id_token"], config.CLIENT_ID, "n-123")
-    assert claims["sub"] == "aaron" and claims["name"] == "Aaron"
+    assert claims["sub"] == "aaron" and claims["name"] == "Aaron Ataklty"
     assert claims["email"] == "aaron@example.com" and claims["aud"] == config.CLIENT_ID
 
 
@@ -411,7 +411,7 @@ def test_userinfo():
     p, v = authz_params()
     toks = tokens_for(p, v, code_from(password_login(httpx.Client(), p))).json()
     r = httpx.get(f"{AS}/userinfo", headers={"Authorization": f"Bearer {toks['access_token']}"})
-    assert r.json() == {"sub": "aaron", "name": "Aaron", "email": "aaron@example.com"}
+    assert r.json() == {"sub": "aaron", "name": "Aaron Ataklty", "email": "aaron@example.com"}
     assert httpx.get(f"{AS}/userinfo").status_code == 401
     assert httpx.get(f"{AS}/userinfo",
                      headers={"Authorization": f"Bearer {mint(scope='doc:read')}"}).status_code == 403
@@ -520,7 +520,7 @@ def web_sign_in(browser):
 def test_website_sign_in_shows_name_and_changelog():
     call(mint(sub="maya"), "log_update", update(summary="Website test entry"))
     page = web_sign_in(httpx.Client()).text
-    assert "Signed in as <b>Aaron</b>" in page and "Website test entry" in page
+    assert "Signed in as <b>Aaron Ataklty</b>" in page and "Website test entry" in page
 
 
 def test_website_escapes_summaries():

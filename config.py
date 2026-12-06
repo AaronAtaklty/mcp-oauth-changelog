@@ -37,7 +37,7 @@ SCOPES = {
 
 # Demo users. A real deployment would delegate login to Microsoft Entra ID, Okta, etc.
 USERS = {
-    "aaron": {"password": "demo-password", "name": "Aaron", "email": "aaron@example.com"},
+    "aaron": {"password": "demo-password", "name": "Aaron Ataklty", "email": "aaron@example.com"},
     "maya": {"password": "maya-password", "name": "Maya", "email": "maya@example.com"},
 }
 
