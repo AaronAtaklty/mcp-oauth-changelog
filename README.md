@@ -1,4 +1,4 @@
-# team-changelog-mcp
+# Team-changelog-mcp
 
 A **team changelog that AI agents keep up to date**. Each developer runs a small agent. When
 they `git push`, the agent has Claude explain the commit and posts it to a shared changelog.
